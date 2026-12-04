@@ -413,6 +413,116 @@ function matchDescriptors(feat1, feat2) {
   }
 }
 
+// ══ ROI selector ════════════════════════════════════════════════════
+let roiDataUrl='', roiCb=null, roiRect=null, roiDragging=false, roiStart={x:0,y:0};
+
+function openROISelector(dataUrl, cb) {
+  roiDataUrl=dataUrl; roiCb=cb; roiRect=null;
+  $('roi-img').src=dataUrl;
+  $('roi-ov').style.display='flex';
+
+  const canvas=$('roi-canvas');
+  const img=$('roi-img');
+
+  function getImgBounds() {
+    // object-fit:contain means image may have letterbox
+    const cr=img.getBoundingClientRect();
+    const natR=img.naturalWidth/img.naturalHeight;
+    const boxR=cr.width/cr.height;
+    let iw,ih,ix,iy;
+    if(natR>boxR){iw=cr.width;ih=cr.width/natR;ix=0;iy=(cr.height-ih)/2;}
+    else{ih=cr.height;iw=cr.height*natR;iy=0;ix=(cr.width-iw)/2;}
+    return {ix,iy,iw,ih};
+  }
+
+  function evPos(e) {
+    const r=canvas.getBoundingClientRect();
+    const t=e.touches?e.touches[0]:e;
+    return {x:t.clientX-r.left, y:t.clientY-r.top};
+  }
+
+  function draw() {
+    const {ix,iy,iw,ih}=getImgBounds();
+    canvas.width=canvas.offsetWidth; canvas.height=canvas.offsetHeight;
+    const ctx=canvas.getContext('2d');
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    if(roiRect){
+      const {x,y,w,h}=roiRect;
+      // dim outside
+      ctx.fillStyle='rgba(0,0,0,0.5)';
+      ctx.fillRect(ix,iy,iw,ih);
+      ctx.clearRect(x,y,w,h);
+      // border
+      ctx.strokeStyle='#F5A623';ctx.lineWidth=2;ctx.strokeRect(x,y,w,h);
+      // corner handles
+      const hs=10;[[x,y],[x+w,y],[x,y+h],[x+w,y+h]].forEach(([hx,hy])=>{
+        ctx.fillStyle='#F5A623';ctx.fillRect(hx-hs/2,hy-hs/2,hs,hs);
+      });
+    } else {
+      // hint
+      ctx.fillStyle='rgba(0,0,0,0.35)';ctx.fillRect(ix,iy,iw,ih);
+      ctx.fillStyle='rgba(255,255,255,0.7)';ctx.font='14px system-ui';ctx.textAlign='center';
+      ctx.fillText('גרור כדי לסמן אזור',canvas.width/2,canvas.height/2);
+    }
+  }
+
+  function onStart(e) {
+    e.preventDefault();
+    roiDragging=true; roiStart=evPos(e); roiRect=null; draw();
+  }
+  function onMove(e) {
+    e.preventDefault();
+    if(!roiDragging) return;
+    const p=evPos(e);
+    roiRect={x:Math.min(roiStart.x,p.x),y:Math.min(roiStart.y,p.y),
+              w:Math.abs(p.x-roiStart.x),h:Math.abs(p.y-roiStart.y)};
+    draw();
+  }
+  function onEnd(e) {
+    e.preventDefault();
+    roiDragging=false;
+    if(roiRect&&(roiRect.w<20||roiRect.h<20)){roiRect=null;}
+    draw();
+  }
+
+  canvas.addEventListener('mousedown',onStart);
+  canvas.addEventListener('mousemove',onMove);
+  canvas.addEventListener('mouseup',onEnd);
+  canvas.addEventListener('touchstart',onStart,{passive:false});
+  canvas.addEventListener('touchmove',onMove,{passive:false});
+  canvas.addEventListener('touchend',onEnd,{passive:false});
+
+  // Draw initially after image loads
+  img.onload=()=>{ setTimeout(draw,50); };
+  if(img.complete) setTimeout(draw,50);
+
+  $('roi-ok').onclick=()=>{
+    const {ix,iy,iw,ih}=getImgBounds();
+    const cw=canvas.offsetWidth, ch=canvas.offsetHeight;
+
+    // Convert canvas pixel ROI to fraction of actual image
+    let roi=null;
+    if(roiRect && roiRect.w>20 && roiRect.h>20){
+      roi={
+        x: Math.max(0,(roiRect.x-ix)/iw),
+        y: Math.max(0,(roiRect.y-iy)/ih),
+        w: Math.min(1,roiRect.w/iw),
+        h: Math.min(1,roiRect.h/ih),
+      };
+    }
+    $('roi-ov').style.display='none';
+    canvas.replaceWith(canvas.cloneNode(false)); // remove listeners
+    roiCb(roiDataUrl, roi);
+  };
+
+  $('roi-cancel').onclick=()=>{
+    $('roi-ov').style.display='none';
+    canvas.replaceWith(canvas.cloneNode(false));
+    roiCb=null;
+  };
+}
+
+
 // ══ object match ════════════════════════════════════════════════════
 let omStream=null, omCb=null, omTargetFeat=null, omName='', omObjRoi=null;
 
