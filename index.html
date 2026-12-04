@@ -162,6 +162,15 @@ const saveLib=()=>store('objLib',objLib);
 const saveSettings=()=>store('settings',settings);
 const saveCustomTones=()=>store('customTones',customTones);
 
+// ── persisted run state (ringing / chain timer / snooze) survives reload ──
+function saveRun(phase,endsAt){
+  if(!activeAlarm)return;
+  const chain=activeAlarm.chain||[];
+  const step=phase==='timer'?timerNextStep:activeChainStep;
+  store('run2',{alarmId:activeAlarm.id,stepIdx:step?chain.indexOf(step):-1,phase,endsAt:endsAt||null});
+}
+function clearRun(){try{localStorage.removeItem('run2')}catch(e){}}
+
 // ══ ringtones ══════════════════════════════════════════════════════
 const RINGTONES=[
   {id:'classic',name:'📢 קלאסי',desc:'ביפים חדים',
@@ -504,7 +513,7 @@ function checkAlarms(){
   if(screen!=='home')return;
   const now=new Date();
   const ts=pad(now.getHours())+':'+pad(now.getMinutes());
-  const key=ts+'-'+now.getDate();
+  const key=ts+'-'+now.getFullYear()+'-'+now.getMonth()+'-'+now.getDate();
   if(key===lastTrigKey)return;
   const a=alarms.find(a=>a.enabled&&a.time===ts&&isAlarmActiveToday(a));
   if(a){lastTrigKey=key;triggerAlarm(a,null);}
@@ -513,49 +522,17 @@ function checkAlarms(){
 // step=null means the root alarm, step=object means a chain step
 function triggerAlarm(alarm,step){
   activeAlarm=alarm;activeChainStep=step;
-  dismissMode=null;screen='dismiss';
+  dismissMode=null;screen='dismiss';saveRun('ring');
   const rid=(step||alarm).ringtone||alarm.ringtone||'classic';
   startSound(rid);startVib();render();
 }
 
 function getStepDismiss(){return activeChainStep||activeAlarm;}
 
-function afterDismiss(){
-  // determine next chain step
-  const currentChain=activeChainStep
-    ? (activeAlarm.chain||[]).find((_,i,arr)=>arr[i-1]===activeChainStep||i===0&&activeChainStep===null) // find after current
-    : null;
-
-  // find index of current step in chain
-  const chain=activeAlarm.chain||[];
-  let nextStepIdx=-1;
-  if(!activeChainStep){
-    // just dismissed root — next is chain[0]
-    nextStepIdx=0;
-  } else {
-    const idx=chain.indexOf(activeChainStep);
-    nextStepIdx=idx+1;
-  }
-
-  const nextStep=chain[nextStepIdx];
-
-  if(nextStep){
-    // Start timer for next step
-    startChainTimer(nextStep,nextStep.minutes);
-  } else {
-    // All done
-    if(activeAlarm.repeat==='once'){
-      alarms=alarms.map(a=>a.id===activeAlarm.id?{...a,enabled:false}:a);saveAlarms();
-    }
-    stopSound();stopVib();closeScanner();closeObjMatch();
-    activeAlarm=null;activeChainStep=null;screen='home';render();
-  }
-}
-
-function startChainTimer(step,minutes){
+function startChainTimer(step,minutes,endsAtMs){
   stopSound();stopVib();
   timerNextStep=step;
-  timerEndsAt=new Date(Date.now()+minutes*60*1000);
+  timerEndsAt=new Date(endsAtMs||Date.now()+minutes*60*1000);saveRun('timer',timerEndsAt.getTime());
   screen='timer';dismissMode=null;
   clearInterval(timerIv);
   timerIv=setInterval(()=>{
@@ -571,6 +548,7 @@ function fmtCD(s){return pad(Math.floor(s/60))+':'+pad(s%60);}
 function dismissAlarm(){
   stopSound();stopVib();closeScanner();closeObjMatch();
   clearTimeout(snoozeTimeout);snoozeTimeout=null;
+  if(!activeAlarm)return; // already ended (e.g. master password)
   activeChainStep=getStepDismiss()===activeAlarm?null:getStepDismiss();
   // actually advance
   const step=getStepDismiss();
@@ -581,17 +559,21 @@ function dismissAlarm(){
   else{
     if(activeAlarm.repeat==='once'){alarms=alarms.map(a=>a.id===activeAlarm.id?{...a,enabled:false}:a);saveAlarms();}
     stopSound();stopVib();
-    activeAlarm=null;activeChainStep=null;screen='home';dismissMode=null;render();
+    activeAlarm=null;activeChainStep=null;clearRun();screen='home';dismissMode=null;render();
   }
 }
 
 function doSnooze(){
   const mins=(activeAlarm.snooze&&activeAlarm.snooze.minutes)||5;
+  const al=activeAlarm,st=activeChainStep;
   stopSound();stopVib();
+  const endsAt=Date.now()+mins*60*1000;
+  saveRun('snooze',endsAt);
   screen='home';dismissMode=null;render();
+  clearTimeout(snoozeTimeout);
   snoozeTimeout=setTimeout(()=>{
-    // re-trigger same alarm/step without requiring dismiss
-    triggerAlarm(activeAlarm,activeChainStep);
+    snoozeTimeout=null;
+    triggerAlarm(al,st);
   },mins*60*1000);
 }
 
@@ -609,7 +591,7 @@ function timerEarlyDismiss(){
   if(nextStep){startChainTimer(nextStep,nextStep.minutes);}
   else{
     if(activeAlarm.repeat==='once'){alarms=alarms.map(a=>a.id===activeAlarm.id?{...a,enabled:false}:a);saveAlarms();}
-    activeAlarm=null;activeChainStep=null;screen='home';render();
+    activeAlarm=null;activeChainStep=null;clearRun();screen='home';render();
   }
 }
 
@@ -645,6 +627,7 @@ function buildDismiss(){
     if(step.barcode)btns.append(dBtn('📷','סרוק ברקוד',()=>{dismissMode='scan';render();openScanner(val=>{if(val===step.barcode)dismissAlarm();else{dismissMode='scan-wrong';render();}});}));
     if(step.objId){const obj=objLib.find(o=>String(o.id)===String(step.objId));if(obj)btns.append(dBtn('📸','צלם חפץ',()=>{dismissMode='object';render();openObjectMatch(obj,()=>dismissAlarm());}));}
     if(step.password)btns.append(dBtn('🔑','הזן סיסמה',()=>{dismissMode='password';render();setTimeout(()=>$('pi')?.focus(),80);}));
+    if(!step.barcode&&!(step.objId&&objLib.find(o=>String(o.id)===String(step.objId)))&&!step.password)btns.append(dBtn('✅','כבה',()=>dismissAlarm()));
     btns.append(dBtn('🔓','מאסטר',()=>{dismissMode='master';render();setTimeout(()=>$('mi')?.focus(),80);}));
     if(activeAlarm.snooze&&activeAlarm.snooze.enabled){
       btns.append(dBtn('😴',`נודניק\n${activeAlarm.snooze.minutes}דק`,doSnooze));
@@ -684,7 +667,7 @@ function buildDismiss(){
     // master password: kill entire chain, go home
     stopSound();stopVib();closeScanner();closeObjMatch();clearInterval(timerIv);
     if(activeAlarm&&activeAlarm.repeat==='once'){alarms=alarms.map(a=>a.id===activeAlarm.id?{...a,enabled:false}:a);saveAlarms();}
-    activeAlarm=null;activeChainStep=null;timerNextStep=null;timerEndsAt=null;screen='home';dismissMode=null;
+    activeAlarm=null;activeChainStep=null;clearRun();timerNextStep=null;timerEndsAt=null;screen='home';dismissMode=null;
     setTimeout(()=>render(),0);return true;
   },()=>{dismissMode=null;render();}));
   wrap.append(content);return wrap;
@@ -727,7 +710,7 @@ function buildTimerScreen(){
     btns.append(timerDBtn('🔓','מאסטר',()=>{
       const pw=div({cls:'fin',style:{width:'100%',display:'flex',flexDirection:'column',gap:'10px',alignItems:'center',marginTop:'8px'}});
       const pi=el('input',{type:'password',placeholder:'סיסמת מאסטר...',dir:'ltr',style:{width:'100%',background:C.card,border:`1.5px solid ${C.border}`,borderRadius:'14px',padding:'13px 16px',fontSize:'20px',textAlign:'center',letterSpacing:'6px',outline:'none',color:C.text}});
-      const go=()=>{if(settings.masterPassword&&pi.value===settings.masterPassword){clearInterval(timerIv);timerNextStep=null;timerEndsAt=null;if(activeAlarm.repeat==='once'){alarms=alarms.map(a=>a.id===activeAlarm.id?{...a,enabled:false}:a);saveAlarms();}activeAlarm=null;screen='home';render();}else{pi.value='';pi.style.borderColor=C.red;setTimeout(()=>pi.style.borderColor=C.border,1200);}};
+      const go=()=>{if(settings.masterPassword&&pi.value===settings.masterPassword){clearInterval(timerIv);timerNextStep=null;timerEndsAt=null;clearRun();if(activeAlarm.repeat==='once'){alarms=alarms.map(a=>a.id===activeAlarm.id?{...a,enabled:false}:a);saveAlarms();}activeAlarm=null;screen='home';render();}else{pi.value='';pi.style.borderColor=C.red;setTimeout(()=>pi.style.borderColor=C.border,1200);}};
       pi.addEventListener('keydown',e=>e.key==='Enter'&&go());
       pw.append(pi,btn({style:{background:C.amber,color:'#000',border:'none',borderRadius:'14px',padding:'12px 32px',fontSize:'15px',fontWeight:700,cursor:'pointer'},onclick:go},'אשר'));
       btns.style.display='none';content.append(pw);setTimeout(()=>pi.focus(),80);
@@ -1139,6 +1122,29 @@ setInterval(()=>{
   }
 },500);
 
+// unlock audio on first user gesture so a later alarm can actually ring
+['click','touchstart','keydown'].forEach(ev=>document.addEventListener(ev,function u(){try{getCtx()}catch(e){}document.removeEventListener(ev,u)},{once:true,passive:true}));
+
+// restore an alarm flow that was interrupted by a reload / tab close
+(function restoreRun(){
+  const r=load('run2',null);
+  if(!r){return;}
+  const al=alarms.find(a=>a.id===r.alarmId);
+  if(!al){clearRun();return;}
+  activeAlarm=al;
+  const chain=al.chain||[];
+  const step=r.stepIdx>=0?chain[r.stepIdx]:null;
+  const left=r.endsAt?r.endsAt-Date.now():0;
+  if(r.phase==='timer'&&step){
+    if(left>0){startChainTimer(step,0,r.endsAt);lastTrigKey=lastTrigKey;}
+    else triggerAlarm(al,step);
+  }else if(r.phase==='snooze'){
+    if(left>0){activeChainStep=step;snoozeTimeout=setTimeout(()=>{snoozeTimeout=null;triggerAlarm(al,step);},left);screen='home';}
+    else triggerAlarm(al,step);
+  }else{
+    triggerAlarm(al,step);
+  }
+})();
 render();
 </script>
 </body>
